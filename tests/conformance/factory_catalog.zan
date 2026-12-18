@@ -1,0 +1,10 @@
+using System;
+using Zan.Game.Factory;
+
+class Program {
+    static void Main() {
+        ForgeCatalog catalog = new ForgeCatalog();
+        Console.WriteLine(catalog.items[0]);
+        Console.WriteLine(catalog.blocks[1] != null);
+    }
+}

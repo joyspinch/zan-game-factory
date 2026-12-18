@@ -1,0 +1,7 @@
+{
+  "factory_catalog": {
+    "arc": true,
+    "out": "tests/conformance/factory_catalog.out",
+    "src": "tests/conformance/factory_catalog.zan"
+  }
+}
