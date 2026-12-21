@@ -6,6 +6,7 @@ namespace Zan.Game.Factory;
 
 public class ForgeCombat {
     private ForgeWorld world;
+    private int seenTopologyVersion;
     private SpatialHash2D enemyHash;
     private int[] candidates;
     private int[] seen;
@@ -16,6 +17,12 @@ public class ForgeCombat {
     private bool allowOffGrid;
     private int[] shieldTowerCells;
     private int shieldTowerCount;
+    private int[] turretCells;
+    private int turretCount;
+    private int[] prismCells;
+    private int prismCount;
+    private int[] supportCells;
+    private int supportCount;
 
     public static int FirstWaveTicks() { return 3500; }
     public static int BetweenWaveTicks() { return 1750; }
@@ -30,7 +37,7 @@ public class ForgeCombat {
     public static int PoweredCooldown() { return 30; }
     public static int CooledCooldown() { return 22; }
     public static int OffGridCooldown() { return 90; }
-    public static int BlastRadius() { return 1800; }  // 臼炮溅射半径（世界单位，1.8 格）
+    public static int BlastRadius() { return 1800; }
     public static int ScatterDamage() { return 16; }
     public static int ScatterCooldown() { return 16; }
     public static int SniperDamage() { return 96; }
@@ -41,20 +48,18 @@ public class ForgeCombat {
     public static int DroneDamage() { return 8; }
     public static int DroneCooldown() { return 22; }
     public static int DroneRange() { return 1300; }
-    public static int DroneSeekRange() { return 5600; }  // 守卫模式下无人机的拦截警戒半径
+    public static int DroneSeekRange() { return 5600; }
     public static int NestBiteDamage() { return 8; }
-    public static int NestStingDamage() { return 18; }  // 巢穴反击拍打无人机的伤害
+    public static int NestStingDamage() { return 18; }
     public static int NestStingRange() { return 1500; }
     public static int PrismDamage() { return 3; }
     public static int PrismRange() { return 6500; }
 
-    // 四种炮塔共用开火循环；分派差异在弹药/伤害/冷却参数表里。
     public static bool TurretFamily(BlockKind kind) {
         return kind == BlockKind.Turret || kind == BlockKind.Scatter
           || kind == BlockKind.Sniper || kind == BlockKind.Mortar;
     }
 
-    // 拔巢战目标选择：最近的存活巢穴；-1 = 全部拔除（敌军从此不再来犯）。
     private int NearestNest(int x, int y) {
         int best = -1;
         long bestSquare = 0;
@@ -71,29 +76,57 @@ public class ForgeCombat {
 
     public ForgeCombat(ForgeWorld state) {
         world = state;
+        seenTopologyVersion = -1;
         int total = world.width * world.height;
         paths = new DistanceField(world.width, world.height);
         pathCosts = new double[total];
         seen = new int[world.enemies.Length];
         enemyHash = SpatialHash2D.Create(ForgeCombat.HashCellSize(), world.enemies.Length);
-        // 空间哈希分桶查询去重：确保目标实体 ID 唯一。
         int side = ForgeCombat.UpgradedRange() * 2 / ForgeCombat.HashCellSize() + 3;
         candidates = new int[world.enemies.Length * side * side];
         allowOffGrid = true; querySequence = 0;
-        shieldTowerCells = new int[world.buildings.Length];
+        shieldTowerCells = new int[total];
         shieldTowerCount = 0;
-        for (int i = 0; i < world.buildings.Length; i = i + 1) {
-            if (world.buildings[i].kind == BlockKind.Shield) {
-                shieldTowerCells[shieldTowerCount] = i;
-                shieldTowerCount = shieldTowerCount + 1;
-            }
-        }
+        turretCells = new int[total];
+        turretCount = 0;
+        prismCells = new int[total];
+        prismCount = 0;
+        supportCells = new int[total];
+        supportCount = 0;
+        RebuildTowerLists();
         world.enemyCount = 0;
         for (int i = 0; i < world.enemies.Length; i = i + 1) {
             if (world.enemies[i].active) { world.enemyCount = world.enemyCount + 1; }
         }
         RebuildPaths();
         RebuildHash();
+    }
+
+    private void RebuildTowerLists() {
+        turretCount = 0;
+        prismCount = 0;
+        supportCount = 0;
+        shieldTowerCount = 0;
+        ForgeBuilding[] buildings = world.buildings;
+        for (int i = 0; i < buildings.Length; i = i + 1) {
+            BlockKind k = buildings[i].kind;
+            if (k == BlockKind.Empty) { continue; }
+            if (ForgeCombat.TurretFamily(k)) {
+                turretCells[turretCount] = i;
+                turretCount = turretCount + 1;
+            } else if (k == BlockKind.Prism) {
+                prismCells[prismCount] = i;
+                prismCount = prismCount + 1;
+            } else if (k == BlockKind.Repair || k == BlockKind.Overdrive || k == BlockKind.Shield) {
+                supportCells[supportCount] = i;
+                supportCount = supportCount + 1;
+                if (k == BlockKind.Shield) {
+                    shieldTowerCells[shieldTowerCount] = i;
+                    shieldTowerCount = shieldTowerCount + 1;
+                }
+            }
+        }
+        seenTopologyVersion = world.topologyVersion;
     }
 
     private int SpawnCell(int lane) { return ForgeMap.SpawnCell(world, lane); }
@@ -111,12 +144,9 @@ public class ForgeCombat {
     private int EntryCost(int cell) {
         ForgeBuilding b = world.buildings[cell];
         if (cell == world.coreCell || !Solid(b.kind)) { return 10; }
-        // 可破坏建筑寻路代价加权：封死迷宫返回有限代价路径。
         return 30 + world.catalog.blocks[(int)b.kind].hp / 12;
     }
 
-    // 重建到炉心的加权距离场。
-    // 地形（岩/水）不可通行；建筑可通行但代价高——敌军宁可绕远也不钻建筑。
     private void RebuildPaths() {
         for (int i = 0; i < pathCosts.Length; i = i + 1) {
             pathCosts[i] = TerrainOpen(i) ? (double)EntryCost(i) : -1.0;
@@ -127,6 +157,7 @@ public class ForgeCombat {
 
     private void RebuildHash() {
         enemyHash.Clear();
+        if (world.enemyCount <= 0) { return; }
         for (int i = 0; i < world.enemies.Length; i = i + 1) {
             ForgeEnemy e = world.enemies[i];
             if (e.active && e.hp > 0) { enemyHash.Insert(i, (double)e.x, (double)e.y, 0.0); }
@@ -136,9 +167,6 @@ public class ForgeCombat {
     private int Strength() {
         return WaveStrength(world, world.wave);
     }
-
-    // ---- 波表：20 波内读目录，之后转公式无尽生成 ----
-    // 难度只作用于数量与强度两个乘区；出兵、存档校验与 UI 预告共用同一公式。
 
     public static int CountScale(int difficulty) {
         if (difficulty <= 0) { return 85; }
@@ -168,7 +196,6 @@ public class ForgeCombat {
         if (wave <= 0) { return 100; }
         int strength = wave <= world.catalog.waves.Length
             ? world.catalog.waves[wave - 1].strength
-            // 每波 +12%：无尽模式下敌人的血量与攻击无限爬升。
             : 100 + wave * 12;
         return ForgeGrid.Max(1, strength * StrengthScale(world.difficulty) / 100);
     }
@@ -178,8 +205,6 @@ public class ForgeCombat {
         return wave % 5 == 0 ? 2 : -1;
     }
 
-    // 下一波构成预告：按 Spawn 的混编公式离线推算各兵种数量。
-    // counts 长度必须为 5（敌方兵种数）；与出兵共用同一公式，预告即真相。
     public static void Preview(ForgeWorld world, int wave, int[] counts) {
         for (int i = 0; i < counts.Length; i = i + 1) { counts[i] = 0; }
         if (wave <= 0) { return; }
@@ -213,8 +238,6 @@ public class ForgeCombat {
         return -1;
     }
 
-    // 出兵口 = 存活敌巢所在通道；巢穴被拔除的通道永绝敌人。
-    // 全部巢穴被拔除后无兵可出，当前波次立即判清。
     private int SpawnLane(int ordinal) {
         int alive = 0;
         for (int i = 0; i < world.nests.Length; i = i + 1) { if (world.nests[i].active) { alive = alive + 1; } }
@@ -235,7 +258,6 @@ public class ForgeCombat {
         int ordinal = ForgeCombat.WaveCount(world, world.wave) - world.spawnRemaining;
         int lane = SpawnLane(ordinal);
         if (lane < 0) {
-            // 全部敌巢已拔除：清空未出兵余量，确保当前波次可正常收尾判清。
             world.spawnRemaining = 0;
             world.bossPending = false;
             world.spawnCooldown = 0;
@@ -243,8 +265,6 @@ public class ForgeCombat {
         }
         int kind = 0;
         if (world.spawnRemaining > 0) {
-            // 波次混编（确定性公式）：3 波起混重兽，5 波起混自爆奔兽，
-            // 7 波起混飞虫——迫使防线同时备好对地纵深与对空火力。
             int roll = (ordinal * 7 + world.wave * 3) % 10;
             if (world.wave >= 7 && roll >= 8) { kind = 3; }
             else if (world.wave >= 5 && roll >= 6) { kind = 4; }
@@ -291,11 +311,9 @@ public class ForgeCombat {
         if (!Solid(b.kind)) { return; }
         EnemyDef def = world.catalog.enemies[e.kind];
         int damage = ForgeGrid.Max(1, def.damage * Strength() / 100);
-        // 力场优先：目标处在盾圈内时火力先砸在屏障上，余量才落到墙体。
         damage = Absorb(cell, damage);
         if (damage > 0) { b.hp = b.hp - damage; }
         e.cooldown = ForgeGrid.Max(1, def.cooldown);
-        // 受击尘土与震屏：炉心受击最重，玩家必须立刻感知。
         world.SpawnEffect(1, e.x, e.y, 0, 0, 10, 5, 0xFFC8A06A, 0);
         for (int i = 0; i < 3; i = i + 1) {
             int dx = ((world.tick * 31 + i * 61 + cell * 17) % 41 - 20) * 6;
@@ -304,14 +322,12 @@ public class ForgeCombat {
         }
         if (cell == world.coreCell) { world.Shake(4); }
         else if (def.damage >= 25) { world.Shake(2); }
-        // 奔兽是消耗品：一次撞击后自爆消失，不计击杀与奖励。
         bool suicide = e.kind == 4;
         if (suicide) {
             e.active = false; e.hp = 0;
             world.enemyCount = ForgeGrid.Max(0, world.enemyCount - 1);
             world.SpawnEffect(2, e.x, e.y, 0, 0, 16, 10, 0xFFE8935A, 0);
         }
-        // 建筑未毁时 EntryCost（仅按目录 maxHp）未变，无需标记全图 pathsDirty；摧毁时由 world.Remove 标记。
         if (b.hp <= 0) {
             world.SpawnEffect(2, ForgeGrid.Center(cell % world.width), ForgeGrid.Center(cell / world.width), 0, 0, 18, 10, 0xFFE8B06A, 0);
             for (int i = 0; i < 6; i = i + 1) {
@@ -326,6 +342,7 @@ public class ForgeCombat {
 
     private void MoveEnemies() {
         if (world.enemyCount <= 0) { return; }
+        int w = world.width;
         for (int i = 0; i < world.enemies.Length; i = i + 1) {
             ForgeEnemy e = world.enemies[i];
             if (!e.active) { continue; }
@@ -339,9 +356,8 @@ public class ForgeCombat {
                 continue;
             }
             if (e.kind == 3) {
-                // 掠翼飞虫无视地形与建筑，直线扑向炉心；抵达即啃咬。
-                int tx = ForgeGrid.Center(world.coreCell % world.width);
-                int ty = ForgeGrid.Center(world.coreCell / world.width);
+                int tx = ForgeGrid.Center(world.coreCell % w);
+                int ty = ForgeGrid.Center(world.coreCell / w);
                 int dx = tx - e.x; int dy = ty - e.y;
                 long square = (long)dx * (long)dx + (long)dy * (long)dy;
                 if (square <= 900L * 900L) {
@@ -355,14 +371,15 @@ public class ForgeCombat {
                 e.y = e.y + (int)((double)dy * (double)step / length);
                 continue;
             }
-            int target = paths.NextAt(cell % world.width, cell / world.width);
+            int cxCell = cell % w;
+            int cyCell = cell / w;
+            int target = paths.NextAt(cxCell, cyCell);
             if (target < 0) { continue; }
-            int centerX = ForgeGrid.Center(cell % world.width);
-            int centerY = ForgeGrid.Center(cell / world.width);
-            int tx = ForgeGrid.Center(target % world.width);
-            int ty = ForgeGrid.Center(target / world.width);
+            int centerX = ForgeGrid.Center(cxCell);
+            int centerY = ForgeGrid.Center(cyCell);
+            int tx = ForgeGrid.Center(target % w);
+            int ty = ForgeGrid.Center(target / w);
             bool blocked = Solid(world.buildings[target].kind);
-            // 网格转向平滑：完成当前中心线位移后再转向。
             if ((tx != centerX && e.y != centerY) || (ty != centerY && e.x != centerX)) {
                 tx = centerX; ty = centerY; blocked = false;
             }
@@ -395,7 +412,6 @@ public class ForgeCombat {
         world.kills = world.kills + 1;
         int reward = world.catalog.enemies[e.kind].reward;
         world.resources.Add(0, reward);
-        // 击杀反馈：闪光 + 径向火花 + 烟尘 + 浮动奖励；巨像额外震屏。
         world.SpawnEffect(2, e.x, e.y, 0, 0, 16, e.kind == 2 ? 16 : 8, 0xFFE8B06A, 0);
         int sparks = e.kind == 2 ? 10 : 6;
         for (int i = 0; i < sparks; i = i + 1) {
@@ -414,21 +430,24 @@ public class ForgeCombat {
     }
 
     private void MoveBullets() {
-        for (int i = 0; i < world.bullets.Length; i = i + 1) {
-            ForgeBullet b = world.bullets[i];
+        ForgeBullet[] bullets = world.bullets;
+        ForgeEnemy[] enemies = world.enemies;
+        int enemyLen = enemies.Length;
+        int speed = ForgeCombat.BulletSpeed();
+        long speedSq = (long)speed * (long)speed;
+        for (int bi = 0; bi < bullets.Length; bi = bi + 1) {
+            ForgeBullet b = bullets[bi];
             if (!b.active) { continue; }
-            if (b.life <= 0 || b.target < 0 || b.target >= world.enemies.Length) { b.active = false; continue; }
-            ForgeEnemy e = world.enemies[b.target];
+            if (b.life <= 0 || b.target < 0 || b.target >= enemyLen) { b.active = false; continue; }
+            ForgeEnemy e = enemies[b.target];
             if (!e.active || e.generation != b.generation || e.hp <= 0) { b.active = false; continue; }
             b.life = b.life - 1;
             int dx = e.x - b.x;
             int dy = e.y - b.y;
             long square = (long)dx * (long)dx + (long)dy * (long)dy;
-            int speed = ForgeCombat.BulletSpeed();
-            if (square <= (long)speed * (long)speed) {
+            if (square <= speedSq) {
                 b.x = e.x; b.y = e.y; b.active = false;
                 e.hp = e.hp - b.damage;
-                // 命中火花：动能方向溅射，热色渐冷。
                 for (int i = 0; i < 3; i = i + 1) {
                     int sx = ((world.tick * 41 + i * 83) % 31 - 15) * 10;
                     int sy = ((world.tick * 23 + i * 59) % 27 - 15) * 10 - 12;
@@ -453,7 +472,8 @@ public class ForgeCombat {
         querySequence = querySequence + 1;
         int count = enemyHash.QueryRange((double)x, (double)y, (double)range, candidates, candidates.Length);
         int best = -1;
-        long bestDistance = (long)range * (long)range + 1L;
+        long rangeSq = (long)range * (long)range;
+        long bestDistance = rangeSq + 1L;
         int bestHp = 0;
         for (int i = 0; i < count; i = i + 1) {
             int slot = candidates[i];
@@ -465,7 +485,7 @@ public class ForgeCombat {
             int dx = e.x - x;
             int dy = e.y - y;
             long square = (long)dx * (long)dx + (long)dy * (long)dy;
-            if (square > (long)range * (long)range) { continue; }
+            if (square > rangeSq) { continue; }
             bool better = best < 0;
             if (mode == 1 && best >= 0) { better = e.hp < bestHp || (e.hp == bestHp && square < bestDistance); }
             else if (mode == 2 && best >= 0) { better = e.hp > bestHp || (e.hp == bestHp && square < bestDistance); }
@@ -477,17 +497,23 @@ public class ForgeCombat {
     }
 
     private int FreeBullet() {
-        for (int i = 0; i < world.bullets.Length; i = i + 1) {
-            int slot = (world.bulletCursor + i) % world.bullets.Length;
-            if (!world.bullets[slot].active) {
-                world.bulletCursor = (slot + 1) % world.bullets.Length;
+        ForgeBullet[] bullets = world.bullets;
+        int len = bullets.Length;
+        int slot = world.bulletCursor;
+        if (slot < 0 || slot >= len) { slot = 0; }
+        for (int i = 0; i < len; i = i + 1) {
+            if (!bullets[slot].active) {
+                int next = slot + 1;
+                if (next == len) { next = 0; }
+                world.bulletCursor = next;
                 return slot;
             }
+            slot = slot + 1;
+            if (slot == len) { slot = 0; }
         }
         return -1;
     }
 
-    // 各炮塔的弹药类型：脉冲/散射吃铜铅（铅优先高伤），狙击纯铅，臼炮吃石墨。
     private int AmmoItem(ForgeBuilding tower) {
         if (tower.kind == BlockKind.Sniper) { return (int)ItemKind.Lead; }
         if (tower.kind == BlockKind.Mortar) { return (int)ItemKind.Graphite; }
@@ -517,8 +543,11 @@ public class ForgeCombat {
 
     private void FireTurrets() {
         int range = TurretRange();
-        for (int cell = 0; cell < world.buildings.Length; cell = cell + 1) {
-            ForgeBuilding tower = world.buildings[cell];
+        ForgeBuilding[] buildings = world.buildings;
+        int w = world.width;
+        for (int tk = 0; tk < turretCount; tk = tk + 1) {
+            int cell = turretCells[tk];
+            ForgeBuilding tower = buildings[cell];
             if (!ForgeCombat.TurretFamily(tower.kind) || tower.hp <= 0) { continue; }
             if (tower.cooldown > 0) { tower.cooldown = tower.cooldown - 1; }
             if (tower.cooldown > 0 || world.enemyCount <= 0) { continue; }
@@ -527,9 +556,8 @@ public class ForgeCombat {
             if (power == 0 && !allowOffGrid) { continue; }
             int ammo = AmmoItem(tower);
             if (tower.stock.Get(ammo) <= 0) { continue; }
-            int x = ForgeGrid.Center(cell % world.width);
-            int y = ForgeGrid.Center(cell / world.width);
-            // 臼炮无法对空；其余炮塔一视同仁。
+            int x = ForgeGrid.Center(cell % w);
+            int y = ForgeGrid.Center(cell / w);
             bool antiAir = tower.kind != BlockKind.Mortar;
             int target = FindTarget(x, y, range, tower.targetMode, antiAir);
             if (target < 0) { continue; }
@@ -547,7 +575,6 @@ public class ForgeCombat {
                 b.blast = tower.kind == BlockKind.Mortar ? 1 : 0;
                 b.life = ForgeCombat.BulletLifetime();
             }
-            // 枪口焰：炮口方向的短促亮斑。
             int mdx = enemy.x - x; int mdy = enemy.y - y;
             int mlen = ForgeGrid.Max(1, (int)Math.Sqrt((double)mdx * mdx + (double)mdy * mdy));
             world.SpawnEffect(0, x + mdx * 700 / mlen, y + mdy * 700 / mlen, mdx * 30 / mlen, mdy * 30 / mlen, 5, 5, 0xFFFFE2A0, 0);
@@ -555,12 +582,11 @@ public class ForgeCombat {
             if (tower.kind == BlockKind.Turret && power > 0 && tower.water >= 2) {
                 tower.water = tower.water - 2; powered = ForgeCombat.CooledCooldown();
             }
-            tower.cooldown = IdleCooldown(tower) - (IdleCooldown(tower) - powered) * power / 1000;
+            int idleCd = IdleCooldown(tower);
+            tower.cooldown = idleCd - (idleCd - powered) * power / 1000;
         }
     }
 
-    // 臼炮落点溅射：半径内其他敌人吃一半伤害。hash 是本 tick 开头的快照，
-    // 溅射用它粗查再做圆形精查；桶冲突会重复 ID，沿用 seen 去重。
     private void Splash(int x, int y, int damage, int exclude) {
         if (querySequence >= 2147483647) {
             for (int i = 0; i < seen.Length; i = i + 1) { seen[i] = 0; }
@@ -582,31 +608,29 @@ public class ForgeCombat {
         }
     }
 
-    // 棱镜聚焦塔：持续光束灼蚀单一目标，无弹药纯耗电；每 tick 结算伤害。
-    // 效率不足即熄火，能量是它的弹药。
     private void FirePrisms() {
-        if (world.enemyCount <= 0) { return; }
+        if (world.enemyCount <= 0 || prismCount == 0) { return; }
         int range = TurretRange();
-        for (int cell = 0; cell < world.buildings.Length; cell = cell + 1) {
-            ForgeBuilding tower = world.buildings[cell];
+        ForgeBuilding[] buildings = world.buildings;
+        int w = world.width;
+        for (int pk = 0; pk < prismCount; pk = pk + 1) {
+            int cell = prismCells[pk];
+            ForgeBuilding tower = buildings[cell];
             if (tower.kind != BlockKind.Prism || tower.hp <= 0) { continue; }
             int power = ForgeGrid.Max(0, ForgeGrid.Min(1000, tower.efficiency));
             if (power == 0) { continue; }
-            int x = ForgeGrid.Center(cell % world.width);
-            int y = ForgeGrid.Center(cell / world.width);
+            int x = ForgeGrid.Center(cell % w);
+            int y = ForgeGrid.Center(cell / w);
             int target = FindTarget(x, y, range, tower.targetMode, true);
             if (target < 0) { continue; }
             ForgeEnemy e = world.enemies[target];
             e.hp = e.hp - ForgeGrid.Max(1, ForgeCombat.PrismDamage() * power / 1000);
-            // 光束端点的灼蚀光斑：紫色系与枪口焰区分。
             world.SpawnEffect(1, e.x + (world.tick * 17 + cell) % 501 - 250, e.y - 300,
               (world.tick * 11 + cell * 7) % 401 - 200, -500, 6, 2, 0xFFCF8AF2, 0);
             if (e.hp <= 0) { Kill(target); }
         }
     }
 
-    // 铁蜂 AI：进攻模式飞向最近存活巢穴啃咬；无巢可拔或守卫模式时，
-    // 拦截警戒半径内的来犯敌人；无事可做则绕核心盘旋待命。
     private void StepUnits() {
         for (int i = 0; i < world.units.Length; i = i + 1) {
             ForgeUnit u = world.units[i];
@@ -665,7 +689,6 @@ public class ForgeCombat {
         b.life = ForgeCombat.BulletLifetime();
     }
 
-    // 待命航线：核心外的确定性圆轨道，slot 相位错开避免叠成一串。
     private void Orbit(ForgeUnit u, int slot) {
         int cx = ForgeGrid.Center(world.coreCell % world.width);
         int cy = ForgeGrid.Center(world.coreCell / world.width);
@@ -686,7 +709,6 @@ public class ForgeCombat {
         n.hp = n.hp - ForgeCombat.NestBiteDamage();
         world.SpawnEffect(1, ForgeGrid.Center(n.x) + (world.tick * 41 + u.x) % 900 - 450,
           ForgeGrid.Center(n.y) - 200, (world.tick * 7 + u.y) % 1600 - 800, -700, 9, 3, 0xFFBFEAF2, 0);
-        // 巢穴不是死靶：每第 4 次受击拍打范围内最近的一架无人机。
         if (world.tick % 4 == 0) { NestSting(slot); }
         if (n.hp <= 0) { DestroyNest(slot); }
     }
@@ -727,7 +749,6 @@ public class ForgeCombat {
             world.SpawnEffect(3, cx + (world.tick * 31 + i * 53) % 1201 - 600, cy,
               (world.tick * 13 + i * 37) % 901 - 450, -240 - i * 30, 34 + i * 6, 6 + i, 0xFF6E675C, 0);
         }
-        // 拔除出兵口的重赏：铜铅应急，钛晶奖励后期扩张。
         world.resources.Add(0, 100); world.resources.Add(1, 60); world.resources.Add(5, 20);
         world.SpawnEffect(4, cx, cy - 500, 0, -10, 60, 14, 0xFFB7F2D8, 0);
         world.Shake(10);
@@ -740,14 +761,10 @@ public class ForgeCombat {
         world.resources.Add(0, 20 + world.wave * 3);
         world.resources.Add(1, 10 + world.wave * 2);
         world.events.Emit(ForgeEventKind.WaveCleared, world.coreCell, world.wave, world.tick);
-        // 第 20 波清完即远征胜利；无尽坚守选择后不再触发。
         if (world.wave >= world.catalog.waves.Length && !world.endless) {
             world.victory = true; world.nextWaveTicks = 0;
         } else { world.nextWaveTicks = ForgeCombat.BetweenWaveTicks(); }
     }
-
-    // ---- 支援三塔：修复投影 / 过护投影 / 力场护盾 ----
-    // 覆盖判定统一用欧氏距离（圆形罩），与渲染的范围圈、护盾泡一致。
 
     private bool Powered(ForgeBuilding tower) { return tower.efficiency > 0; }
 
@@ -759,7 +776,6 @@ public class ForgeCombat {
 
     private int ShieldMax(ForgeBuilding tower) { return world.catalog.blocks[(int)BlockKind.Shield].hp * 3; }
 
-    // 把伤害先记在覆盖目标的存活盾上（仅扫活跃护盾塔列表）；返回穿透后仍要落在建筑上的余量。
     private int Absorb(int cell, int damage) {
         int remaining = damage;
         int shieldRadius = world.catalog.blocks[(int)BlockKind.Shield].powerRadius;
@@ -780,8 +796,13 @@ public class ForgeCombat {
 
     private void StepSupport() {
         shieldTowerCount = 0;
-        for (int i = 0; i < world.buildings.Length; i = i + 1) {
-            ForgeBuilding tower = world.buildings[i];
+        ForgeBuilding[] buildings = world.buildings;
+        int w = world.width;
+        int h = world.height;
+        int curTick = world.tick;
+        for (int sk = 0; sk < supportCount; sk = sk + 1) {
+            int i = supportCells[sk];
+            ForgeBuilding tower = buildings[i];
             if (tower.kind != BlockKind.Repair && tower.kind != BlockKind.Overdrive && tower.kind != BlockKind.Shield) { continue; }
             if (tower.hp <= 0 || !Powered(tower)) { continue; }
             if (tower.kind == BlockKind.Shield) {
@@ -789,36 +810,44 @@ public class ForgeCombat {
                 shieldTowerCount = shieldTowerCount + 1;
             }
             int radius = world.catalog.blocks[(int)tower.kind].powerRadius;
+            int rSq = radius * radius;
             if (tower.kind == BlockKind.Overdrive) {
-                // 增益写缓存：工厂读 (boostTick, boostPow)；重叠取最大，断供 3 tick 后失效。
                 int pow = 1000 + 650 * tower.efficiency / 1000;
-                int ox = i % world.width; int oy = i / world.width;
-                for (int dy = -radius; dy <= radius; dy = dy + 1) {
-                    int y = oy + dy;
-                    if (y < 0 || y >= world.height) { continue; }
-                    for (int dx = -radius; dx <= radius; dx = dx + 1) {
-                        int x = ox + dx;
-                        if (x < 0 || x >= world.width) { continue; }
-                        if (dx * dx + dy * dy > radius * radius) { continue; }
-                        int cell = y * world.width + x;
-                        if (world.boostTick[cell] != world.tick || world.boostPow[cell] < pow) {
+                int ox = i % w; int oy = i / w;
+                int yMin = oy - radius < 0 ? 0 : oy - radius;
+                int yMax = oy + radius >= h ? h - 1 : oy + radius;
+                int xMin = ox - radius < 0 ? 0 : ox - radius;
+                int xMax = ox + radius >= w ? w - 1 : ox + radius;
+                for (int y = yMin; y <= yMax; y = y + 1) {
+                    int dy = y - oy;
+                    int remSq = rSq - dy * dy;
+                    int rowOff = y * w;
+                    for (int x = xMin; x <= xMax; x = x + 1) {
+                        int dx = x - ox;
+                        if (dx * dx > remSq) { continue; }
+                        int cell = rowOff + x;
+                        if (world.boostTick[cell] != curTick || world.boostPow[cell] < pow) {
                             world.boostPow[cell] = pow;
                         }
-                        world.boostTick[cell] = world.tick;
+                        world.boostTick[cell] = curTick;
                     }
                 }
             } else if (tower.kind == BlockKind.Repair) {
                 int heal = ForgeGrid.Max(1, 2 * tower.efficiency / 1000);
-                int ox = i % world.width; int oy = i / world.width;
-                for (int dy = -radius; dy <= radius; dy = dy + 1) {
-                    int y = oy + dy;
-                    if (y < 0 || y >= world.height) { continue; }
-                    for (int dx = -radius; dx <= radius; dx = dx + 1) {
-                        int x = ox + dx;
-                        if (x < 0 || x >= world.width) { continue; }
-                        if (dx * dx + dy * dy > radius * radius) { continue; }
-                        int cell = y * world.width + x;
-                        ForgeBuilding b = world.buildings[cell];
+                int ox = i % w; int oy = i / w;
+                int yMin = oy - radius < 0 ? 0 : oy - radius;
+                int yMax = oy + radius >= h ? h - 1 : oy + radius;
+                int xMin = ox - radius < 0 ? 0 : ox - radius;
+                int xMax = ox + radius >= w ? w - 1 : ox + radius;
+                for (int y = yMin; y <= yMax; y = y + 1) {
+                    int dy = y - oy;
+                    int remSq = rSq - dy * dy;
+                    int rowOff = y * w;
+                    for (int x = xMin; x <= xMax; x = x + 1) {
+                        int dx = x - ox;
+                        if (dx * dx > remSq) { continue; }
+                        int cell = rowOff + x;
+                        ForgeBuilding b = buildings[cell];
                         if (b.kind == BlockKind.Empty || b.hp <= 0 || b.kind == BlockKind.Repair) { continue; }
                         int maxHp = b.kind == BlockKind.Core ? world.coreMaxHp : world.catalog.blocks[(int)b.kind].hp;
                         if (b.hp < maxHp) {
@@ -836,10 +865,13 @@ public class ForgeCombat {
     public void Step() {
         if (world.defeated || world.victory) { return; }
         if (world.buildings[world.coreCell].hp <= 0) { LoseCore(); return; }
+        if (seenTopologyVersion != world.topologyVersion) { RebuildTowerLists(); }
         if (world.pathsDirty) { RebuildPaths(); }
+        if (seenTopologyVersion != world.topologyVersion) { RebuildTowerLists(); }
         AdvanceWave();
         MoveEnemies();
         if (world.defeated) { return; }
+        if (seenTopologyVersion != world.topologyVersion) { RebuildTowerLists(); }
         MoveBullets();
         RebuildHash();
         FireTurrets();

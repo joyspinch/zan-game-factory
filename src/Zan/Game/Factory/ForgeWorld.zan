@@ -34,6 +34,7 @@ public class ForgeWorld {
     public int batteryStored;
     public bool topologyDirty;
     public bool pathsDirty;
+    public int topologyVersion;
     public ForgeCatalog catalog;
     public ForgeTile[] tiles;
     public ForgeBuilding[] buildings;
@@ -66,14 +67,18 @@ public class ForgeWorld {
         resources = new Stock(); researched = new bool[15]; researched[0] = true;
         events = new ForgeEvents(); coreCell = (height / 2) * width + width / 2;
         coreMaxHp = 2400; nextWaveTicks = 3500; topologyDirty = true; pathsDirty = true;
+        topologyVersion = 1;
         effectCursor = 0; shake = 0; difficulty = 1;
     }
     // kind: 0 枪口焰, 1 命中火花, 2 爆炸闪光, 3 烟尘, 4 浮动奖励文字, 5 建造尘埃
     public void SpawnEffect(int kind, int x, int y, int vx, int vy, int life, int size, int color, int value) {
         int idx = effectCursor;
-        if (idx < 0 || idx >= effects.Length) { idx = 0; }
+        int len = effects.Length;
+        if (idx < 0 || idx >= len) { idx = 0; }
         ForgeEffect e = effects[idx];
-        effectCursor = (idx + 1) % effects.Length;
+        int next = idx + 1;
+        if (next >= len) { next = 0; }
+        effectCursor = next;
         e.active = true; e.kind = kind; e.x = x; e.y = y; e.vx = vx; e.vy = vy;
         e.life = life; e.maxLife = life; e.size = size; e.color = color; e.value = value;
     }
@@ -133,6 +138,7 @@ public class ForgeWorld {
         b.direction = direction % 4; b.hp = catalog.blocks[(int)kind].hp;
         if (kind == BlockKind.Assembler) { b.recipe = 2; }
         topologyDirty = true; pathsDirty = true;
+        topologyVersion = topologyVersion + 1;
     }
     public bool Remove(int cell, bool refund) {
         if (cell < 0 || cell >= width * height) { return false; }
@@ -144,21 +150,17 @@ public class ForgeWorld {
             for (int i = 0; i < 4; i = i + 1) { if (b.cargo[i] > 0) { resources.Add(b.cargo[i] - 1, 1); } }
         }
         b.Reset(); topologyDirty = true; pathsDirty = true;
-        events.Emit(ForgeEventKind.Removed, cell, 0, tick); return true;
+        topologyVersion = topologyVersion + 1;
+        events.Emit(ForgeEventKind.Removed, cell, 0, tick);
+        return true;
     }
     public bool Research(int tech) {
-        if (tech <= 0 || tech >= 15 || researched[tech] || defeated || victory) { return false; }
+        if (defeated || victory || tech <= 0 || tech >= 15 || researched[tech]) { return false; }
         TechDef def = catalog.techs[tech];
         if (!researched[def.parent] || !resources.Pay(def.cost)) { return false; }
         researched[tech] = true;
-        if (tech == 5) { coreMaxHp = coreMaxHp + 1200; buildings[coreCell].hp = buildings[coreCell].hp + 1200; }
-        events.Emit(ForgeEventKind.Researched, coreCell, tech, tick); return true;
-    }
-    public bool Feed(int cell, int item, int quantity) {
-        if (cell < 0 || cell >= width * height || item < 0 || item >= 6 || quantity < 1) { return false; }
-        ForgeBuilding b = buildings[cell];
-        if (b.kind == BlockKind.Empty || b.kind == BlockKind.Core || b.stock.Total() + quantity > 24) { return false; }
-        if (!resources.Take(item, quantity)) { return false; }
-        b.stock.Add(item, quantity); return true;
+        if (tech == 5) { coreMaxHp = 3600; buildings[coreCell].hp = ForgeGrid.Min(coreMaxHp, buildings[coreCell].hp + 1200); }
+        events.Emit(ForgeEventKind.Researched, coreCell, tech, tick);
+        return true;
     }
 }
