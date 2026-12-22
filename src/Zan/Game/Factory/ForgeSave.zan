@@ -205,9 +205,9 @@ public class ForgeSave {
     }
     public static ForgeWorld Decode(JsonValue root) {
         // v5 固定 37 键；v4 固定 36 键；v3 固定 35 键；v1/v2 旧档没有 units/nests/droneMode（32 键）。
-        bool hasUnits = root.Get("units") != null;
-        bool hasEndless = root.Get("endless") != null;
-        bool hasDifficulty = root.Get("difficulty") != null;
+        bool hasUnits = root.Has("units");
+        bool hasEndless = root.Has("endless");
+        bool hasDifficulty = root.Has("difficulty");
         ForgeSave.Object(root, hasDifficulty ? 37 : hasEndless ? 36 : hasUnits ? 35 : 32);
         int version = ForgeSave.Int(root, "version", 1, ForgeSave.Version());
         ForgeSave.Require(hasUnits == (version >= 3));
@@ -295,7 +295,7 @@ public class ForgeSave {
         JsonValue bullets = ForgeSave.Member(root, "bullets"); ForgeSave.Array(bullets, 384);
         for (int i = 0; i < 384; i = i + 1) {
             // v1 档没有 blast 字段（7 键）；v2 起固定 8 键。
-            bool hasBlast = bullets.At(i).Get("blast") != null;
+            bool hasBlast = bullets[i].Has("blast");
             JsonValue value = bullets.At(i); ForgeSave.Object(value, hasBlast ? 8 : 7);
             ForgeBullet b = world.bullets[i];
             b.active = ForgeSave.Bool(value, "active");
